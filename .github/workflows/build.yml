@@ -1,0 +1,20 @@
+name: Build probe
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the Switch 2 devkit image
+        run: |
+          git clone https://github.com/ouncebrew/ounce-devkit /tmp/ounce-devkit
+          git -C /tmp/ounce-devkit checkout 707bcc9f2ce4042bd34eff03b6d3f7eb2670aa2b
+          docker build -t ounce-devkit /tmp/ounce-devkit
+      - name: Build the NRO
+        run: |
+          DIR=$(dirname "$(find . -name Makefile | head -n 1)")
+          docker run --rm -v "$PWD:/build/probe" -w "/build/probe/$DIR" ounce-devkit make
+      - uses: actions/upload-artifact@v4
+        with:
+          name: witchtime-probe
+          path: "**/witchtime-probe.nro"
