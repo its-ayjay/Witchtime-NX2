@@ -16,3 +16,6 @@ typedef struct {
 } WtDump;
 
 WtDump wt_dump_check(const char *dir, WtLog log);
+
+/* The Old Picture Book (program1/): optional to the game, so it never fails the dump. */
+int wt_program1_check(const char *dir, WtLog log);

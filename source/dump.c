@@ -94,3 +94,50 @@ WtDump wt_dump_check(const char *dir, WtLog log) {
     log("Dump: %s", r.ok ? "PASS" : "FAIL");
     return r;
 }
+
+static int count_files(const char *path, int depth) {
+    DIR *d = opendir(path);
+    if (!d) return 0;
+    int n = 0;
+    struct dirent *e;
+    while ((e = readdir(d))) {
+        if (e->d_name[0] == '.') continue;
+        char sub[1024];
+        snprintf(sub, sizeof sub, "%s/%s", path, e->d_name);
+        DIR *inner = depth < 4 ? opendir(sub) : NULL;
+        if (inner) {
+            closedir(inner);
+            n += count_files(sub, depth + 1);
+        } else {
+            n++;
+        }
+    }
+    closedir(d);
+    return n;
+}
+
+int wt_program1_check(const char *dir, WtLog log) {
+    static const char *const names[] = {"main", "sdk", "main.npdm"};
+    char sub[512];
+    snprintf(sub, sizeof sub, "%s/program1", dir);
+    int missing = 0;
+    for (int i = 0; i < 3; i++) {
+        uint8_t h[0x60];
+        const char *magic = i == 2 ? "META" : "NSO0";
+        if (!read_header(sub, names[i], h, sizeof h) || memcmp(h, magic, 4)) {
+            log("  MISSING or BAD  program1/exefs/%s", names[i]);
+            missing++;
+        } else if (i < 2) {
+            log("  ok       program1/exefs/%s (%llu MiB in memory)", names[i], (unsigned long long)(nso_span(h) >> 20));
+        } else {
+            log("  ok       program1/exefs/%s", names[i]);
+        }
+    }
+    char romfs[600];
+    snprintf(romfs, sizeof romfs, "%s/romfs", sub);
+    int files = count_files(romfs, 0);
+    log("  program1/romfs: %d files (Witch Time expects 36)", files);
+    if (files < 36) missing++;
+    log("Program 1: %s", missing ? "INCOMPLETE" : "PASS");
+    return !missing;
+}

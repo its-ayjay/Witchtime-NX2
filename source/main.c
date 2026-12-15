@@ -4,6 +4,7 @@
 #include <stdarg.h>
 #include <stddef.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -25,14 +26,14 @@ static void say(const char *fmt, ...) {
     va_start(ap, fmt);
     vsnprintf(line, sizeof line, fmt, ap);
     va_end(ap);
-    printf("%s\n", line);
-    consoleUpdate(NULL);
     if (g_report) {          /* on the card at once: a later test may crash */
         fprintf(g_report, "%s\n", line);
         fflush(g_report);
         fsync(fileno(g_report));
         fsdevCommitDevice("sdmc");
     }
+    printf("%s\n", line);
+    consoleUpdate(NULL);
 }
 
 /* ---- memory and addresses */
@@ -115,12 +116,35 @@ static void unmap(Image *im) {
 
 /* ---- Vulkan */
 
+static VKAPI_ATTR VkBool32 VKAPI_CALL vk_message(VkDebugUtilsMessageSeverityFlagBitsEXT severity,
+        VkDebugUtilsMessageTypeFlagsEXT type, const VkDebugUtilsMessengerCallbackDataEXT *data, void *user) {
+    (void)severity, (void)type, (void)user;
+    say("  driver: %s", data->pMessage);
+    return VK_FALSE;
+}
+
 static void vulkan_report(void) {
+    setenv("MESA_LOG_LEVEL", "debug", 1);
+    if (freopen(WT_ROOT "/vulkan-log.txt", "w", stderr)) setvbuf(stderr, NULL, _IONBF, 0);
+    VkDebugUtilsMessengerCreateInfoEXT dbg = {
+        .sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT,
+        .messageSeverity = VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT | VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT,
+        .messageType = VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT | VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT,
+        .pfnUserCallback = vk_message,
+    };
+    static const char *const extensions[] = {VK_EXT_DEBUG_UTILS_EXTENSION_NAME};
     VkApplicationInfo app = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = VK_API_VERSION_1_3};
-    VkInstanceCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app};
+    VkInstanceCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app,
+                               .pNext = &dbg, .enabledExtensionCount = 1, .ppEnabledExtensionNames = extensions};
     VkInstance inst;
     VkResult r = vkCreateInstance(&ci, NULL, &inst);
     if (r != VK_SUCCESS) { say("Vulkan: FAIL, vkCreateInstance %d", r); return; }
+    PFN_vkCreateDebugUtilsMessengerEXT make =
+        (PFN_vkCreateDebugUtilsMessengerEXT)vkGetInstanceProcAddr(inst, "vkCreateDebugUtilsMessengerEXT");
+    PFN_vkDestroyDebugUtilsMessengerEXT drop =
+        (PFN_vkDestroyDebugUtilsMessengerEXT)vkGetInstanceProcAddr(inst, "vkDestroyDebugUtilsMessengerEXT");
+    VkDebugUtilsMessengerEXT messenger = VK_NULL_HANDLE;
+    if (make) make(inst, &dbg, NULL, &messenger);
     uint32_t n = 1;
     VkPhysicalDevice dev;
     r = vkEnumeratePhysicalDevices(inst, &n, &dev);
@@ -139,6 +163,7 @@ static void vulkan_report(void) {
         for (uint32_t i = 0; i < m.memoryHeapCount; i++)
             say("  GPU heap %u: %llu MiB", i, (unsigned long long)(m.memoryHeaps[i].size >> 20));
     }
+    if (messenger && drop) drop(inst, messenger, NULL);
     vkDestroyInstance(inst, NULL);
 }
 
@@ -150,7 +175,7 @@ extern void wt_resume(ThreadExceptionDump *ctx) __attribute__((noreturn));
 _Static_assert(offsetof(ThreadExceptionDump, cpu_gprs) == 16 && offsetof(ThreadExceptionDump, sp) == 264 &&
                offsetof(ThreadExceptionDump, pc) == 272, "offsets used by fault.s");
 
-alignas(16) u8 __nx_exception_stack[0x4000];
+alignas(16) u8 __nx_exception_stack[0x8000];
 u64 __nx_exception_stack_size = sizeof(__nx_exception_stack);
 u32 __nx_exception_ignoredebug = 1;
 
@@ -158,12 +183,16 @@ static u64 *g_page;
 static volatile int g_faults;
 
 void __libnx_exception_handler(ThreadExceptionDump *ctx) {
+    say("  handler reached: error 0x%x pc %llx (expected %llx) address %llx (expected %llx)", ctx->error_desc,
+        (unsigned long long)ctx->pc.x, (unsigned long long)wt_probe_store,
+        (unsigned long long)ctx->far.x, (unsigned long long)g_page);
     if (ctx->pc.x == (u64)wt_probe_store && ctx->far.x == (u64)g_page && !g_faults) {
         g_faults = 1;
-        if (R_SUCCEEDED(svcSetMemoryPermission(g_page, 0x1000, Perm_Rw))) wt_resume(ctx);
+        Result rc = svcSetMemoryPermission(g_page, 0x1000, Perm_Rw);
+        say("  unprotect: 0x%x, resuming", rc);
+        if (R_SUCCEEDED(rc)) wt_resume(ctx);
     }
-    say("CRASH: error 0x%x pc %llx address %llx", ctx->error_desc,
-        (unsigned long long)ctx->pc.x, (unsigned long long)ctx->far.x);
+    say("CRASH: not recoverable");
     svcExitProcess();
 }
 
@@ -190,7 +219,7 @@ int main(void) {
     mkdir(WT_DUMP, 0777);
     g_report = fopen(WT_ROOT "/probe-report.txt", "w");
 
-    say("Witch Time Switch 2 probe 0.1 (does not run the game yet)");
+    say("Witch Time Switch 2 probe 0.2 (does not run the game yet)");
     if (appletGetAppletType() != AppletType_Application)
         say("WARNING: applet mode. Open hbmenu by holding R while starting a game.");
 
@@ -199,8 +228,11 @@ int main(void) {
     u64 main_span = dump.main_span ? dump.main_span : 64ULL << 20;
     u64 sdk_span = dump.sdk_span ? dump.sdk_span : 16ULL << 20;
 
+    say("Heap given to this app: %llu MiB", (unsigned long long)(envGetHeapOverrideSize() >> 20));
     memory_report(main_span, sdk_span);
     vulkan_report();
+
+    wt_program1_check(WT_DUMP, say);
 
     Image main_im = {0}, sdk_im = {0};
     map_test("main", GUEST_BASE, main_span, &main_im);
